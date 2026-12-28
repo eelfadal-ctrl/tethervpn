@@ -30,16 +30,16 @@ Who it is for:
 
 **System proxy** is the original one. It writes the phone's address into Windows, and every app that follows the Windows proxy setting goes through the tunnel: Chrome, Edge, and most other programs.
 
-**Local relay** runs a small proxy inside TetherVPN, on `127.0.0.1` and nothing else. Apps point at that address once and never change it again, whatever the phone's address becomes, because the relay looks the phone up again for every new connection. It speaks plain HTTP and HTTPS: HTTPS comes in as `CONNECT`, and the relay opens the same tunnel on the phone's proxy and then copies bytes in both directions. It streams everything, so large downloads and video are not held in memory.
+**Local relay** runs a small proxy inside TetherVPN, on `127.0.0.1` and nothing else, and also points the Windows proxy at it. So one button sends everything through the phone, and nothing has to be configured twice: every app that follows the Windows proxy follows the relay, at an address that never changes. Nothing ever needs the phone's address again, because the relay looks the phone up again for every new connection. It speaks plain HTTP and HTTPS: HTTPS comes in as `CONNECT`, and the relay opens the same tunnel on the phone's proxy and then copies bytes in both directions. It streams everything, so large downloads and video are not held in memory.
 
 | | System proxy | Local relay |
 | --- | --- | --- |
-| What changes | `ProxyEnable` and `ProxyServer` in Windows | nothing outside the app |
-| Who uses it | Windows and the apps that follow it (Chrome, Edge) | any app you point at `127.0.0.1` by hand (Telegram, Firefox) |
+| What changes | `ProxyEnable` and `ProxyServer` in Windows | the same two values, pointing at `127.0.0.1`, put back when you switch the relay off |
+| Who uses it | Windows and the apps that follow it (Chrome, Edge) | everything, Telegram and Firefox included, as long as the app is set to use the system proxy |
 | Phone address changes | you have to turn it off and on again | nothing to do, the next connection uses the new address |
 | Needs admin | no | no |
 
-The two modes are independent. Turning the relay on leaves the Windows proxy exactly as it was, and the status card shows both, so you always see what is on. Only one can be *selected* at a time, because the button and the card follow the mode you picked.
+The two modes are not used at the same time: the button and the status card follow the mode you picked, and switching back to *System proxy* stops the relay and gives your Windows proxy back. The card always says what the Windows proxy is set to, so there is nothing to guess.
 
 ## How to set it up (phone to PC)
 
@@ -75,26 +75,34 @@ USB tethering or the phone's hotspot, either is fine.
 
 Open TetherVPN, leave **Mode** on *System proxy*, leave **Source** on *Router gateway*, set **Port** to the port from step 1, and press **Turn proxy on**. The window fills in the address it used, so you can see exactly what the PC is pointed at. Press **Test connection** if you want to be sure traffic is flowing.
 
-### 4. Point Telegram and Firefox at the relay (one time each)
+### 4. Telegram and Firefox: leave them on the system proxy
 
-These two keep their own proxy settings and ignore the Windows one, so the system proxy never reaches them. Switch **Mode** to *Local relay*, keep the port at `8080`, and press **Turn relay on**. The card shows `127.0.0.1:8080` and the phone address it is forwarding to. Then set each app up once:
+Switch **Mode** to *Local relay*, keep the port at `8080`, and press **Turn relay on**. The card shows `127.0.0.1:8080`, the phone address it forwards to, and the Windows proxy now pointing at the relay, so everything on the PC goes through the phone.
+
+This is the route to use first for Telegram and Firefox too, because it needs no address in either app and never goes stale:
 
 **Telegram Desktop**
 
 1. Settings, then **Advanced**.
-2. **Connection type**, then **Use custom proxy**.
-3. **Add proxy**: type **HTTP**, hostname `127.0.0.1`, port `8080`, no username or password.
-4. Save, then restart Telegram.
+2. **Connection type**, then **Use system proxy settings**.
+3. Fully quit Telegram from the tray icon and open it again. Closing the window is not enough, it keeps running.
 
 **Firefox**
 
 1. Settings, search for `proxy`, open **Network Settings**, then **Settings...**
-2. Choose **Manual proxy configuration**.
-3. **HTTP Proxy** `127.0.0.1`, **Port** `8080`.
-4. Tick **Also use this proxy for HTTPS**.
-5. OK.
+2. Choose **Use system proxy settings**. On a normal install this is already selected.
+3. OK.
 
-That is the whole setup. From then on you only press **Turn relay on** and **Turn relay off**; the two apps never need the phone's address again, even when the phone comes back with a different one.
+Nothing else to set. The address those apps see is `127.0.0.1`, which the relay keeps, so when the phone comes back with a different address nothing needs changing anywhere.
+
+**If an app ignores the system proxy** (an older or portable Telegram build can), point that one app at the relay by hand instead:
+
+- Telegram Desktop: Settings, Advanced, Connection type, **Use custom proxy**, Add proxy, type **HTTP**, hostname `127.0.0.1`, port `8080`, no username or password, save, restart.
+- Firefox: same Network Settings screen, **Manual proxy configuration**, HTTP Proxy `127.0.0.1`, Port `8080`, tick **Also use this proxy for HTTPS**.
+
+Both routes go through the same relay, so use whichever the app respects. From then on you only press **Turn relay on** and **Turn relay off**.
+
+Turning the relay off, or closing TetherVPN, puts your Windows proxy back exactly as it was before: if it was off, it goes back to off, and if it pointed somewhere else, it goes back to that.
 
 If an app stops loading pages while the relay is on, press **Test connection**: it now goes through the relay itself, so a failure means the phone's proxy is not answering, not that the app is misconfigured.
 
@@ -116,7 +124,8 @@ There is no background service, no driver and no network interception: it flips 
 2. **Look the phone up.** For every new connection it asks the same source logic as above for the address: the default gateway, or the custom server you typed. That is why a new phone address needs no restart.
 3. **Plain HTTP** is forwarded to the phone's proxy as it arrived, with the full URL kept, on a fresh upstream connection, and the answer is streamed straight back.
 4. **HTTPS** arrives as `CONNECT host:port`. The relay opens the tunnel on the phone's proxy, passes the answer back to the app, then copies bytes both ways until either side is done.
-5. **Tidy up.** A connection that has been silent for two minutes is closed, at most 200 run at once, and pressing **Turn relay off** (or closing the window) closes the listener and every connection, and gives the port back immediately.
+5. **Point Windows at itself.** The previous `ProxyEnable`, `ProxyServer` and `ProxyOverride` are saved, then Windows is pointed at `127.0.0.1:<port>`, so system-proxy apps join in. The saved values are also written to `settings.ini`, so if the app is killed the next start puts them back.
+6. **Tidy up.** A connection that has been silent for two minutes is closed, at most 200 run at once, and pressing **Turn relay off** (or closing the window) closes the listener and every connection, gives the port back immediately, and restores the Windows proxy exactly as it was.
 
 The relay is a few hundred lines of plain C in `relay.c`, no driver, no admin rights, no separate service.
 
@@ -130,7 +139,7 @@ Only three values, all under `HKCU\Software\Microsoft\Windows\CurrentVersion\Int
 | `ProxyServer` | `<host>:<port>` on, removed off |
 | `ProxyOverride` | your bypass list, removed when empty |
 
-In *Local relay* mode it writes none of these: it opens a socket on `127.0.0.1` and forwards traffic. Nothing else. No services, no drivers, no elevation, no admin prompt, no scheduled tasks, no network calls of its own except the optional connection test.
+In *Local relay* mode it writes the same three values, pointing at `127.0.0.1`, and then puts back exactly what was there when you switch the relay off or close the app. Nothing else. No services, no drivers, no elevation, no admin prompt, no scheduled tasks, no network calls of its own except the optional connection test.
 
 ## Requirements
 
@@ -171,7 +180,8 @@ That builds the relay without the GUI and runs `relay_selftest.py` against it wi
 
 ## Notes and limits
 
-- Firefox and Telegram keep their own proxy settings and ignore the Windows proxy. That is what the relay is for; see step 4 above.
+- Telegram and Firefox have to be told to use the system proxy, once: their own "custom proxy" setting takes priority over the Windows one. With relay mode on, the system proxy is `127.0.0.1` and stays valid, which is why the system route is the one to use. See step 4 for the fallback if an app ignores it.
+- If Windows refuses the proxy write (rare, usually a locked-down account), the relay still starts and the status card says the Windows proxy could not be set, so you can set it by hand in Settings, Network, Proxy.
 - A wrong proxy address will cut your internet until you press the button again. That is what the button is for.
 - The relay only listens on `127.0.0.1`, so other machines on the network cannot use it. That is deliberate.
 - Apps that use their own DNS over HTTPS inside the app (some browsers) may still resolve names themselves; the relay forwards what the app sends it.

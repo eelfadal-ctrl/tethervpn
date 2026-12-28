@@ -13,7 +13,7 @@
 
 #define REGPATH L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
 #define APPNAME L"TetherVPN"
-#define APPVERSION L"1.2.0"
+#define APPVERSION L"1.2.1"
 #define TELEGRAM_URL L"https://t.me/fatmi24"
 #define WM_APP_HOVER (WM_APP + 1)
 
@@ -50,6 +50,17 @@ static char g_upHost[128] = {0};
 static CRITICAL_SECTION g_gwLock;
 static char g_gwCache[64] = {0};
 static DWORD g_gwTick = 0;
+
+/* The Windows proxy as it was before relay mode took it over, so switching
+   the relay off can put back exactly what was there. Kept in settings.ini as
+   well, so a crash cannot leave the machine pointed at a dead relay. */
+static int g_restoreValid = 0;
+static int g_restoreEnable = 0;
+static int g_restoreHasServer = 0;
+static char g_restoreServer[512] = {0};
+static int g_restoreHasOverride = 0;
+static char g_restoreOverride[1024] = {0};
+static int g_proxyTakeFailed = 0;
 
 /* last strings painted, so the status card only repaints when it changes */
 static wchar_t g_lastTitle[128], g_lastDetail[700], g_lastSub[700];
@@ -94,21 +105,46 @@ static void RegReadProxy(wchar_t *server, size_t cch, int *enabled)
     RegCloseKey(k);
 }
 
-static void RegWriteStr(const wchar_t *name, const wchar_t *val)
+/* Reads a string value and says whether it was there at all. */
+static int RegReadStr(const wchar_t *name, wchar_t *out, size_t cch)
 {
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, REGPATH, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
-    if (val && val[0]) RegSetValueExW(k, name, 0, REG_SZ, (const BYTE *)val, (DWORD)((wcslen(val) + 1) * sizeof(wchar_t)));
-    else RegDeleteValueW(k, name);
+    int found = 0;
+    out[0] = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REGPATH, 0, KEY_READ, &k) != ERROR_SUCCESS) return 0;
+    {
+        DWORD type = 0, cb = (DWORD)(cch * sizeof(wchar_t));
+        if (RegQueryValueExW(k, name, NULL, &type, (LPBYTE)out, &cb) == ERROR_SUCCESS) found = 1;
+        else out[0] = 0;
+    }
     RegCloseKey(k);
+    out[cch - 1] = 0;
+    return found;
 }
 
-static void RegWriteDword(const wchar_t *name, DWORD v)
+static int RegWriteStr(const wchar_t *name, const wchar_t *val)
 {
     HKEY k;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, REGPATH, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
-    RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE *)&v, sizeof(v));
+    int ok = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REGPATH, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return 0;
+    if (val && val[0]) {
+        ok = (RegSetValueExW(k, name, 0, REG_SZ, (const BYTE *)val,
+                             (DWORD)((wcslen(val) + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+    } else {
+        ok = (RegDeleteValueW(k, name) == ERROR_SUCCESS) || (GetLastError() == ERROR_FILE_NOT_FOUND);
+    }
     RegCloseKey(k);
+    return ok;
+}
+
+static int RegWriteDword(const wchar_t *name, DWORD v)
+{
+    HKEY k;
+    int ok;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REGPATH, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return 0;
+    ok = (RegSetValueExW(k, name, 0, REG_DWORD, (const BYTE *)&v, sizeof(v)) == ERROR_SUCCESS);
+    RegCloseKey(k);
+    return ok;
 }
 
 static void RefreshWininet(void)
@@ -236,9 +272,14 @@ static void SaveSettings(void)
     WideCharToMultiByte(CP_UTF8, 0, bypass, -1, u3, sizeof(u3), NULL, NULL);
     HANDLE fh = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (fh == INVALID_HANDLE_VALUE) return;
-    char buf[1400];
-    int n = _snprintf(buf, sizeof(buf), "server=%s\nport=%s\nbypass=%s\nsource=%d\nmode=%d\n",
-                      u1, u2, u3, (int)SendMessageW(hCombo, CB_GETCURSEL, 0, 0), g_mode);
+    char buf[4096];
+    int n = _snprintf(buf, sizeof(buf),
+                      "server=%s\nport=%s\nbypass=%s\nsource=%d\nmode=%d\n"
+                      "restore=%d\nrestore_enable=%d\nrestore_has_server=%d\nrestore_server=%s\n"
+                      "restore_has_override=%d\nrestore_override=%s\n",
+                      u1, u2, u3, (int)SendMessageW(hCombo, CB_GETCURSEL, 0, 0), g_mode,
+                      g_restoreValid, g_restoreEnable, g_restoreHasServer, g_restoreServer,
+                      g_restoreHasOverride, g_restoreOverride);
     DWORD w; if (n > 0) WriteFile(fh, buf, (DWORD)n, &w, NULL);
     CloseHandle(fh);
 }
@@ -252,7 +293,7 @@ static void LoadSettings(void)
     if (!file[0]) return;
     HANDLE fh = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (fh == INVALID_HANDLE_VALUE) return;
-    char buf[1400]; DWORD got = 0;
+    char buf[4096]; DWORD got = 0;
     if (!ReadFile(fh, buf, sizeof(buf)-1, &got, NULL)) got = 0;
     CloseHandle(fh); buf[got] = 0;
     char *line = strtok(buf, "\n");
@@ -263,8 +304,70 @@ static void LoadSettings(void)
         else if (!strncmp(line, "bypass=", 7)) { wchar_t w[512]; MultiByteToWideChar(CP_UTF8,0,line+7,-1,w,512); SetWindowTextW(hBypass, w); }
         else if (!strncmp(line, "source=", 7)) { int s = atoi(line+7); SendMessageW(hCombo, CB_SETCURSEL, s == 1 ? 1 : 0, 0); }
         else if (!strncmp(line, "mode=", 5)) { int m = atoi(line+5); g_mode = (m == 1) ? MODE_RELAY : MODE_SYSTEM; SendMessageW(hMode, CB_SETCURSEL, g_mode, 0); }
+        else if (!strncmp(line, "restore=", 8)) g_restoreValid = atoi(line+8) ? 1 : 0;
+        else if (!strncmp(line, "restore_enable=", 15)) g_restoreEnable = atoi(line+15) ? 1 : 0;
+        else if (!strncmp(line, "restore_has_server=", 19)) g_restoreHasServer = atoi(line+19) ? 1 : 0;
+        else if (!strncmp(line, "restore_server=", 15)) strncpy(g_restoreServer, line+15, sizeof(g_restoreServer)-1);
+        else if (!strncmp(line, "restore_has_override=", 21)) g_restoreHasOverride = atoi(line+21) ? 1 : 0;
+        else if (!strncmp(line, "restore_override=", 17)) strncpy(g_restoreOverride, line+17, sizeof(g_restoreOverride)-1);
         line = strtok(NULL, "\n");
     }
+}
+
+/* Relay mode points Windows at itself, so the apps that follow the Windows
+   proxy go through the relay too and nothing needs setting up twice. What was
+   there before is kept, and put back when the relay stops. */
+static void RelayTakeSystemProxy(int port)
+{
+    wchar_t server[512], over[512], addr[64];
+    int en = 0;
+
+    RegReadProxy(server, 512, &en);
+    g_restoreEnable = en;
+    g_restoreHasServer = RegReadStr(L"ProxyServer", server, sizeof(server) / sizeof(server[0]));
+    g_restoreHasOverride = RegReadStr(L"ProxyOverride", over, sizeof(over) / sizeof(over[0]));
+    g_restoreServer[0] = 0;
+    g_restoreOverride[0] = 0;
+    WideCharToMultiByte(CP_UTF8, 0, server, -1, g_restoreServer, sizeof(g_restoreServer), NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, over, -1, g_restoreOverride, sizeof(g_restoreOverride), NULL, NULL);
+    g_restoreValid = 1;
+
+    _snwprintf(addr, 64, L"127.0.0.1:%d", port);
+    g_proxyTakeFailed = 0;
+    if (!RegWriteStr(L"ProxyServer", addr)) g_proxyTakeFailed = 1;
+    if (!RegWriteDword(L"ProxyEnable", 1)) g_proxyTakeFailed = 1;
+    RefreshWininet();
+}
+
+/* Puts the Windows proxy back exactly as it was before the relay took it. */
+static void RelayRestoreSystemProxy(void)
+{
+    wchar_t w[1024];
+    if (!g_restoreValid) return;
+
+    if (g_restoreHasServer && g_restoreServer[0]) {
+        MultiByteToWideChar(CP_UTF8, 0, g_restoreServer, -1, w, 1024);
+        RegWriteStr(L"ProxyServer", w);
+    } else {
+        RegWriteStr(L"ProxyServer", NULL);
+    }
+    if (g_restoreHasOverride) {
+        MultiByteToWideChar(CP_UTF8, 0, g_restoreOverride, -1, w, 1024);
+        RegWriteStr(L"ProxyOverride", w);
+    } else {
+        RegWriteStr(L"ProxyOverride", NULL);
+    }
+    RegWriteDword(L"ProxyEnable", g_restoreEnable ? 1 : 0);
+    RefreshWininet();
+
+    g_restoreValid = 0;
+    g_restoreEnable = 0;
+    g_restoreHasServer = 0;
+    g_restoreHasOverride = 0;
+    g_restoreServer[0] = 0;
+    g_restoreOverride[0] = 0;
+    g_proxyTakeFailed = 0;
+    SaveSettings();
 }
 
 /* ---------- state ---------- */
@@ -294,7 +397,8 @@ static void StatusStrings(wchar_t *title, wchar_t *detail, wchar_t *sub, int *on
             wcscpy(title, L"Relay is off");
             wcscpy(detail, L"Apps point at 127.0.0.1 and never change");
         }
-        if (en && server[0]) _snwprintf(sub, 700, L"Windows proxy: on (%s)", server);
+        if (g_proxyTakeFailed) wcscpy(sub, L"Windows proxy: could not be set, set it by hand");
+        else if (en && server[0]) _snwprintf(sub, 700, L"Windows proxy: on (%s)", server);
         else wcscpy(sub, L"Windows proxy: off");
     } else {
         *on = en;
@@ -396,6 +500,7 @@ static void ToggleRelay(void)
 
     if (RelayRunning()) {
         RelayStop();
+        RelayRestoreSystemProxy();
         KillTimer(g_hwnd, 1);
         g_testMsg[0] = 0;
         UpdateUi();
@@ -438,6 +543,7 @@ static void ToggleRelay(void)
         MessageBoxW(g_hwnd, werr[0] ? werr : L"The relay could not be started.", APPNAME, MB_ICONWARNING);
         return;
     }
+    RelayTakeSystemProxy(port);
     SetTimer(g_hwnd, 1, 1000, NULL);
     SaveSettings();
     UpdateUi();
@@ -450,6 +556,7 @@ static void OnModeChange(void)
     if (m == g_mode) return;
     if (m == MODE_SYSTEM && RelayRunning()) {
         RelayStop();
+        RelayRestoreSystemProxy();
         KillTimer(g_hwnd, 1);
         g_testMsg[0] = 0;
     }
@@ -595,7 +702,7 @@ static void PaintWindow(HWND h)
 
     /* safety + footer */
     RECT sf = { S(24), S(580), R - S(24), S(624) };
-    DrawTextIn(dc, L"System proxy mode covers Windows and the apps that follow it. Relay mode gives Telegram and Firefox one fixed address, 127.0.0.1. If the internet stops working, press the button again to turn it off.",
+    DrawTextIn(dc, L"Relay mode sends everything through the phone and puts your Windows proxy back when you turn it off. An app that ignores the system proxy can be pointed at 127.0.0.1 instead. If the internet stops working, press the button again.",
                sf, fTiny, C_MUTED, DT_LEFT | DT_TOP | DT_WORDBREAK);
     RECT foot = { S(24), S(630), R - S(280), S(654) };
     DrawTextIn(dc, L"Version " APPVERSION L"   ·   MIT license",
@@ -717,6 +824,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         SetWindowSubclass(hTg, BtnProc, 109, 0);
         SetWindowSubclass(hAbout, BtnProc, 110, 0);
         LoadSettings();
+        if (g_restoreValid) RelayRestoreSystemProxy();
         {
             wchar_t raw[128], clean[128];
             GetWindowTextW(hServer, raw, 128);
@@ -796,7 +904,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case 110: {
             wchar_t msg[900];
             _snwprintf(msg, 900,
-                L"%s %s\n\nTwo ways to reach your phone's proxy:\n\nSystem proxy turns the Windows proxy on and off in one click.\n\nLocal relay runs a small proxy on 127.0.0.1, so Telegram and Firefox can be pointed at one address that never changes.\n\nUse the Contact the developer button at the bottom of the window to reach the author.\n\nMIT license. Source code included with the program.",
+                L"%s %s\n\nTwo ways to reach your phone's proxy:\n\nSystem proxy turns the Windows proxy on and off in one click.\n\nLocal relay runs a small proxy on 127.0.0.1 and points Windows at it, so everything goes through the phone at one address that never changes. An app that keeps its own proxy setting can be pointed at 127.0.0.1 instead.\n\nUse the Contact the developer button at the bottom of the window to reach the author.\n\nMIT license. Source code included with the program.",
                 APPNAME, APPVERSION);
             MessageBoxW(h, msg, L"About " APPNAME, MB_ICONINFORMATION);
             return 0;
@@ -808,6 +916,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_DESTROY:
         KillTimer(h, 1);
         RelayStop();
+        RelayRestoreSystemProxy();
         SaveSettings();
         PostQuitMessage(0);
         return 0;

@@ -2,6 +2,14 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - 2026-12-28
+
+### Changed
+- **Relay mode now takes the Windows proxy with it.** Turning the relay on also points `ProxyEnable`/`ProxyServer` at `127.0.0.1:<port>`, so Chrome, Edge and every other app that follows the Windows proxy go through the relay without any per-app setup. Turning it off, closing the app, or switching back to *System proxy* restores the previous `ProxyEnable`, `ProxyServer` and `ProxyOverride` exactly as they were, including a proxy that pointed somewhere else.
+- The previous values are also written to `settings.ini`, so if the app is killed while the relay is on, the next start puts the Windows proxy back instead of leaving the machine pointed at a dead relay.
+- The status card says when Windows refused the proxy write, so the relay can still be used with a hand-set proxy.
+- Telegram Desktop and Firefox work through the system proxy again, because the address Windows is pointed at is now `127.0.0.1` and never changes. Both need one thing once: *Use system proxy settings* instead of a custom proxy. The custom `127.0.0.1:8080` setting stays as the fallback for a build that ignores the system proxy.
+
 ## [1.2.0] - 2026-12-28
 
 ### Added
