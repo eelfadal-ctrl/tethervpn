@@ -4,7 +4,7 @@
 
 You tether your phone, the phone is running a VPN or tunnel (v2rayNG, Clash Meta, FlClash, Every Proxy and similar), and the PC gets internet. But the PC does not get the tunnel: Windows keeps sending its traffic straight out over the tethered connection, unencrypted and unrouted, while everything on the phone goes through the VPN. The proxy your phone exposes on the local network is the way across, and pointing Windows at it by hand, then undoing it afterwards, is the annoying part.
 
-TetherVPN does exactly that one job. It finds the phone on the network by itself, writes the proxy into Windows, and one press takes it back out.
+TetherVPN does exactly that one job. It finds the phone on the network by itself, writes the proxy into Windows, and one press takes it back out. It can also run a small relay on `127.0.0.1`, for the apps that keep their own proxy settings and refuse to follow Windows.
 
 Who it is for:
 
@@ -17,13 +17,29 @@ Who it is for:
 ## What it does
 
 - Reads the real state from the registry and shows it plainly: on or off, and the exact address in use.
-- One button toggles it.
+- One button toggles whichever mode you picked.
+- **Two modes**: the Windows system proxy, or a local relay on `127.0.0.1` for apps that have their own proxy settings.
 - **Router gateway** mode finds the default gateway by itself and uses `<gateway>:<port>`. This is the tethering case: the phone becomes the gateway, so the address is found for you.
 - **Custom server** mode takes any `host:port` you type.
 - **Bypass list** writes `ProxyOverride` (default `<local>`, semicolon separated).
 - **Test connection** checks that traffic actually gets through before you rely on it.
 - **Copy address** puts the current proxy address on the clipboard.
-- Remembers your settings in `%APPDATA%\TetherVPN\settings.ini`.
+- Remembers your settings in `%APPDATA%\TetherVPN\settings.ini`, including the mode.
+
+## Two modes
+
+**System proxy** is the original one. It writes the phone's address into Windows, and every app that follows the Windows proxy setting goes through the tunnel: Chrome, Edge, and most other programs.
+
+**Local relay** runs a small proxy inside TetherVPN, on `127.0.0.1` and nothing else. Apps point at that address once and never change it again, whatever the phone's address becomes, because the relay looks the phone up again for every new connection. It speaks plain HTTP and HTTPS: HTTPS comes in as `CONNECT`, and the relay opens the same tunnel on the phone's proxy and then copies bytes in both directions. It streams everything, so large downloads and video are not held in memory.
+
+| | System proxy | Local relay |
+| --- | --- | --- |
+| What changes | `ProxyEnable` and `ProxyServer` in Windows | nothing outside the app |
+| Who uses it | Windows and the apps that follow it (Chrome, Edge) | any app you point at `127.0.0.1` by hand (Telegram, Firefox) |
+| Phone address changes | you have to turn it off and on again | nothing to do, the next connection uses the new address |
+| Needs admin | no | no |
+
+The two modes are independent. Turning the relay on leaves the Windows proxy exactly as it was, and the status card shows both, so you always see what is on. Only one can be *selected* at a time, because the button and the card follow the mode you picked.
 
 ## How to set it up (phone to PC)
 
@@ -57,9 +73,34 @@ USB tethering or the phone's hotspot, either is fine.
 
 ### 3. Point Windows at it
 
-Open TetherVPN, leave **Source** on *Router gateway*, set **Port** to the port from step 1, and press **Turn proxy on**. The window fills in the address it used, so you can see exactly what the PC is pointed at. Press **Test connection** if you want to be sure traffic is flowing.
+Open TetherVPN, leave **Mode** on *System proxy*, leave **Source** on *Router gateway*, set **Port** to the port from step 1, and press **Turn proxy on**. The window fills in the address it used, so you can see exactly what the PC is pointed at. Press **Test connection** if you want to be sure traffic is flowing.
+
+### 4. Point Telegram and Firefox at the relay (one time each)
+
+These two keep their own proxy settings and ignore the Windows one, so the system proxy never reaches them. Switch **Mode** to *Local relay*, keep the port at `8080`, and press **Turn relay on**. The card shows `127.0.0.1:8080` and the phone address it is forwarding to. Then set each app up once:
+
+**Telegram Desktop**
+
+1. Settings, then **Advanced**.
+2. **Connection type**, then **Use custom proxy**.
+3. **Add proxy**: type **HTTP**, hostname `127.0.0.1`, port `8080`, no username or password.
+4. Save, then restart Telegram.
+
+**Firefox**
+
+1. Settings, search for `proxy`, open **Network Settings**, then **Settings...**
+2. Choose **Manual proxy configuration**.
+3. **HTTP Proxy** `127.0.0.1`, **Port** `8080`.
+4. Tick **Also use this proxy for HTTPS**.
+5. OK.
+
+That is the whole setup. From then on you only press **Turn relay on** and **Turn relay off**; the two apps never need the phone's address again, even when the phone comes back with a different one.
+
+If an app stops loading pages while the relay is on, press **Test connection**: it now goes through the relay itself, so a failure means the phone's proxy is not answering, not that the app is misconfigured.
 
 ## How it works
+
+**System proxy mode**
 
 1. **Read the state.** It reads `ProxyEnable` and `ProxyServer` from `HKCU\...\Internet Settings` every time it paints, so the window never shows a stale state, even if the proxy was changed somewhere else.
 2. **Find the address.** In *Router gateway* mode it enumerates the adapters (`GetAdaptersInfo`) and takes the first real IPv4 default gateway. With USB or Wi-Fi tethering that gateway is the phone. In *Custom server* mode it uses whatever you typed.
@@ -68,6 +109,16 @@ Open TetherVPN, leave **Source** on *Router gateway*, set **Port** to the port f
 5. **Off** reverses it: `ProxyEnable = 0`, `ProxyServer` removed, same refresh.
 
 There is no background service, no driver and no network interception: it flips the same switch you would flip by hand in Settings, Network, Proxy.
+
+**Local relay mode**
+
+1. **Listen.** It binds a socket to `127.0.0.1` on the port in the Port field, and nothing else on the machine can reach it.
+2. **Look the phone up.** For every new connection it asks the same source logic as above for the address: the default gateway, or the custom server you typed. That is why a new phone address needs no restart.
+3. **Plain HTTP** is forwarded to the phone's proxy as it arrived, with the full URL kept, on a fresh upstream connection, and the answer is streamed straight back.
+4. **HTTPS** arrives as `CONNECT host:port`. The relay opens the tunnel on the phone's proxy, passes the answer back to the app, then copies bytes both ways until either side is done.
+5. **Tidy up.** A connection that has been silent for two minutes is closed, at most 200 run at once, and pressing **Turn relay off** (or closing the window) closes the listener and every connection, and gives the port back immediately.
+
+The relay is a few hundred lines of plain C in `relay.c`, no driver, no admin rights, no separate service.
 
 ## What it touches
 
@@ -79,7 +130,7 @@ Only three values, all under `HKCU\Software\Microsoft\Windows\CurrentVersion\Int
 | `ProxyServer` | `<host>:<port>` on, removed off |
 | `ProxyOverride` | your bypass list, removed when empty |
 
-Nothing else. No services, no drivers, no elevation, no admin prompt, no scheduled tasks, no network calls of its own except the optional connection test.
+In *Local relay* mode it writes none of these: it opens a socket on `127.0.0.1` and forwards traffic. Nothing else. No services, no drivers, no elevation, no admin prompt, no scheduled tasks, no network calls of its own except the optional connection test.
 
 ## Requirements
 
@@ -104,16 +155,26 @@ Any mingw-w64 cross compiler works. On Linux:
 ```sh
 sudo apt install gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
 x86_64-w64-mingw32-windres res.rc -O coff -o res.o
-x86_64-w64-mingw32-gcc -O2 -s -municode -mwindows tethervpn.c res.o \
-  -o TetherVPN.exe -lwininet -liphlpapi -ladvapi32 -lcomctl32 -lgdi32 -luser32 -lshell32
+x86_64-w64-mingw32-gcc -O2 -s -municode -mwindows tethervpn.c relay.c res.o \
+  -o TetherVPN.exe -lwininet -liphlpapi -ladvapi32 -lcomctl32 -lgdi32 -luser32 -lshell32 -lws2_32
 ```
 
 Or use `./build.sh`, which builds both architectures if both toolchains are present. The GitHub Actions workflow builds both on every tag.
 
+The relay is tested without a Windows machine, because `relay.c` also builds on Linux:
+
+```sh
+sh run-tests.sh
+```
+
+That builds the relay without the GUI and runs `relay_selftest.py` against it with a stand-in for the phone's proxy: plain HTTP forwarding, `CONNECT` tunnelling, a 4 MB body, 30 connections at once, no upstream, the upstream address changing mid-run, and the port being free again after a stop. CI runs it on every push.
+
 ## Notes and limits
 
-- Firefox and Telegram keep their own proxy settings and ignore this.
+- Firefox and Telegram keep their own proxy settings and ignore the Windows proxy. That is what the relay is for; see step 4 above.
 - A wrong proxy address will cut your internet until you press the button again. That is what the button is for.
+- The relay only listens on `127.0.0.1`, so other machines on the network cannot use it. That is deliberate.
+- Apps that use their own DNS over HTTPS inside the app (some browsers) may still resolve names themselves; the relay forwards what the app sends it.
 - It only changes settings for the current user, so it never needs admin rights and cannot break another account.
 
 ## Code signing policy

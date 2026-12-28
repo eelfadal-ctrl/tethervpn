@@ -2,6 +2,21 @@
 
 All notable changes to this project are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-28
+
+### Added
+- **Local relay mode.** The app can now run a small proxy on `127.0.0.1` that forwards plain HTTP and HTTPS (`CONNECT`) to the phone's proxy. Apps that keep their own proxy settings, Telegram Desktop and Firefox in particular, are pointed at `127.0.0.1:8080` once and keep working when the phone's address changes, because the relay looks the upstream up again for every new connection.
+- A **Mode** selector (System proxy / Local relay) in the Advanced card, remembered in `settings.ini`.
+- The status card now shows the address in use and the state of the other mode as well, so it is never ambiguous what is on.
+- `relay.c` and `relay.h`, with a headless test harness (`run-tests.sh`) that CI runs on every push: HTTP forwarding, `CONNECT` tunnelling, a 4 MB streamed body, 30 simultaneous connections, a missing upstream, the upstream changing mid-run, and the port being released on stop.
+
+### Changed
+- **Test connection** goes through the relay when relay mode is on, so it tests the path the apps actually use.
+- The window is slightly taller, with a Mode row and a third status line.
+
+### Fixed
+- Removed a leftover no-op file open in the settings writer.
+
 ## [1.1.0] - 2026-12-16
 
 ### Changed

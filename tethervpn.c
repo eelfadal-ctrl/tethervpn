@@ -1,5 +1,6 @@
 #define _WIN32_WINNT 0x0601
 #define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <windows.h>
 #include <wininet.h>
 #include <iphlpapi.h>
@@ -8,10 +9,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wchar.h>
+#include "relay.h"
 
 #define REGPATH L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
 #define APPNAME L"TetherVPN"
-#define APPVERSION L"1.1.0"
+#define APPVERSION L"1.2.0"
 #define TELEGRAM_URL L"https://t.me/fatmi24"
 #define WM_APP_HOVER (WM_APP + 1)
 
@@ -30,12 +32,28 @@
 
 static HINSTANCE g_inst;
 static HWND g_hwnd, hStatusCard;
-static HWND hPrimary, hSecondary, hCombo, hServer, hPort, hBypass, hCopy, hTg, hAbout;
+static HWND hPrimary, hSecondary, hCombo, hServer, hPort, hBypass, hCopy, hTg, hAbout, hMode;
 static HFONT fH1, fH2, fSmall, fTiny, fBtn;
 static HICON g_icon;
 static int g_dpi = 96;
 static int g_hoverPrimary = 0, g_hoverSecondary = 0;
 static wchar_t g_testMsg[256];
+
+#define MODE_SYSTEM 0
+#define MODE_RELAY  1
+static int g_mode = MODE_SYSTEM;
+
+/* what the relay dials, copied out of the window so its threads never touch it */
+static int g_upCustom = 0;
+static int g_upPort = 8080;
+static char g_upHost[128] = {0};
+static CRITICAL_SECTION g_gwLock;
+static char g_gwCache[64] = {0};
+static DWORD g_gwTick = 0;
+
+/* last strings painted, so the status card only repaints when it changes */
+static wchar_t g_lastTitle[128], g_lastDetail[700], g_lastSub[700];
+static int g_lastOn = -1;
 
 #define S(x) MulDiv((x), g_dpi, 96)
 #define PT(x) (-MulDiv((x), g_dpi, 72))
@@ -134,6 +152,46 @@ static int GetGatewayV4(char *out, size_t cch)
     free(buf); return 0;
 }
 
+/* The relay asks for the upstream on every new connection; enumerating the
+   adapters each time would be wasteful, and the phone's address rarely moves
+   more than once. One second of caching is invisible to the user and keeps a
+   burst of connections from piling up. */
+static int GatewayCached(char *out, size_t cch)
+{
+    DWORD now = GetTickCount();
+    int ok = 0;
+    out[0] = 0;
+    EnterCriticalSection(&g_gwLock);
+    if (g_gwCache[0] && now - g_gwTick < 1000) ok = 1;
+    else {
+        g_gwCache[0] = 0;
+        if (GetGatewayV4(g_gwCache, sizeof(g_gwCache))) { g_gwTick = now; ok = 1; }
+    }
+    if (ok) { strncpy(out, g_gwCache, cch - 1); out[cch - 1] = 0; }
+    LeaveCriticalSection(&g_gwLock);
+    return ok;
+}
+
+/* Called by the relay for every new connection: this is what makes a changed
+   phone address take effect without restarting anything. */
+static int AppUpstream(char *host, size_t cch, int *port, void *ud)
+{
+    char gw[64];
+    (void)ud;
+    if (g_upCustom) {
+        if (!g_upHost[0]) return 0;
+        strncpy(host, g_upHost, cch - 1);
+        host[cch - 1] = 0;
+        *port = g_upPort;
+        return 1;
+    }
+    if (!GatewayCached(gw, sizeof(gw))) return 0;
+    strncpy(host, gw, cch - 1);
+    host[cch - 1] = 0;
+    *port = g_upPort;
+    return 1;
+}
+
 /* keep only the host part of "host:port", and reject obviously bad hosts */
 static void CleanHost(const wchar_t *in, wchar_t *out, size_t cch)
 {
@@ -176,12 +234,11 @@ static void SaveSettings(void)
     WideCharToMultiByte(CP_UTF8, 0, server, -1, u1, sizeof(u1), NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, port, -1, u2, sizeof(u2), NULL, NULL);
     WideCharToMultiByte(CP_UTF8, 0, bypass, -1, u3, sizeof(u3), NULL, NULL);
-    FILE *f = fopen("/dev/null", "w"); if (f) fclose(f);
     HANDLE fh = CreateFileW(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (fh == INVALID_HANDLE_VALUE) return;
     char buf[1400];
-    int n = _snprintf(buf, sizeof(buf), "server=%s\nport=%s\nbypass=%s\nsource=%d\n",
-                      u1, u2, u3, (int)SendMessageW(hCombo, CB_GETCURSEL, 0, 0));
+    int n = _snprintf(buf, sizeof(buf), "server=%s\nport=%s\nbypass=%s\nsource=%d\nmode=%d\n",
+                      u1, u2, u3, (int)SendMessageW(hCombo, CB_GETCURSEL, 0, 0), g_mode);
     DWORD w; if (n > 0) WriteFile(fh, buf, (DWORD)n, &w, NULL);
     CloseHandle(fh);
 }
@@ -205,57 +262,208 @@ static void LoadSettings(void)
         else if (!strncmp(line, "port=", 5) && line[5]) { wchar_t w[16]; MultiByteToWideChar(CP_UTF8,0,line+5,-1,w,16); SetWindowTextW(hPort, w); }
         else if (!strncmp(line, "bypass=", 7)) { wchar_t w[512]; MultiByteToWideChar(CP_UTF8,0,line+7,-1,w,512); SetWindowTextW(hBypass, w); }
         else if (!strncmp(line, "source=", 7)) { int s = atoi(line+7); SendMessageW(hCombo, CB_SETCURSEL, s == 1 ? 1 : 0, 0); }
+        else if (!strncmp(line, "mode=", 5)) { int m = atoi(line+5); g_mode = (m == 1) ? MODE_RELAY : MODE_SYSTEM; SendMessageW(hMode, CB_SETCURSEL, g_mode, 0); }
         line = strtok(NULL, "\n");
     }
 }
 
 /* ---------- state ---------- */
 
+/* The two lines under the title of the status card, for whichever mode is
+   selected, plus whether that mode is on. */
+static void StatusStrings(wchar_t *title, wchar_t *detail, wchar_t *sub, int *on)
+{
+    wchar_t server[512];
+    int en = 0, relay = RelayRunning();
+    RegReadProxy(server, 512, &en);
+
+    if (g_mode == MODE_RELAY) {
+        *on = relay;
+        if (relay) {
+            char uh[256];
+            int uport = 0;
+            wcscpy(title, L"Relay is on");
+            if (AppUpstream(uh, sizeof(uh), &uport, NULL)) {
+                wchar_t wh[256];
+                MultiByteToWideChar(CP_ACP, 0, uh, -1, wh, 256);
+                _snwprintf(detail, 700, L"127.0.0.1:%d  ->  %s:%d", RelayListenPort(), wh, uport);
+            } else {
+                _snwprintf(detail, 700, L"127.0.0.1:%d  ->  no phone found yet", RelayListenPort());
+            }
+        } else {
+            wcscpy(title, L"Relay is off");
+            wcscpy(detail, L"Apps point at 127.0.0.1 and never change");
+        }
+        if (en && server[0]) _snwprintf(sub, 700, L"Windows proxy: on (%s)", server);
+        else wcscpy(sub, L"Windows proxy: off");
+    } else {
+        *on = en;
+        wcscpy(title, en ? L"Proxy is on" : L"Proxy is off");
+        if (en && server[0]) _snwprintf(detail, 700, L"Address in use:   %s", server);
+        else wcscpy(detail, L"Address in use:   none");
+        if (relay) _snwprintf(sub, 700, L"Local relay: on (127.0.0.1:%d)", RelayListenPort());
+        else wcscpy(sub, L"Local relay: off");
+    }
+}
+
 static void UpdateUi(void)
 {
-    wchar_t server[512]; int en = 0;
-    RegReadProxy(server, 512, &en);
+    wchar_t title[128], detail[700], sub[700];
+    int on = 0;
     int custom = (SendMessageW(hCombo, CB_GETCURSEL, 0, 0) == 1);
+
+    StatusStrings(title, detail, sub, &on);
     EnableWindow(hServer, custom);
-    if (en && server[0]) SetWindowTextW(hPrimary, L"Turn proxy off");
-    else SetWindowTextW(hPrimary, L"Turn proxy on");
-    InvalidateRect(g_hwnd, NULL, TRUE);
+    if (g_mode == MODE_RELAY)
+        SetWindowTextW(hPrimary, RelayRunning() ? L"Turn relay off" : L"Turn relay on");
+    else
+        SetWindowTextW(hPrimary, on ? L"Turn proxy off" : L"Turn proxy on");
+
+    if (wcscmp(title, g_lastTitle) || wcscmp(detail, g_lastDetail) ||
+        wcscmp(sub, g_lastSub) || on != g_lastOn) {
+        wcscpy(g_lastTitle, title);
+        wcscpy(g_lastDetail, detail);
+        wcscpy(g_lastSub, sub);
+        g_lastOn = on;
+        InvalidateRect(g_hwnd, NULL, FALSE);
+    }
+}
+
+static void CopyText(const wchar_t *text)
+{
+    if (!OpenClipboard(g_hwnd)) return;
+    EmptyClipboard();
+    {
+        size_t cb = (wcslen(text) + 1) * sizeof(wchar_t);
+        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, cb);
+        if (g) {
+            void *p = GlobalLock(g);
+            if (p) { memcpy(p, text, cb); GlobalUnlock(g); SetClipboardData(CF_UNICODETEXT, g); }
+        }
+    }
+    CloseClipboard();
 }
 
 static void TestConnection(void)
 {
-    wchar_t server[512]; int en = 0;
+    wchar_t server[512];
+    int en = 0;
     RegReadProxy(server, 512, &en);
+
+    if (g_mode == MODE_RELAY && !RelayRunning()) {
+        MessageBoxW(g_hwnd, L"Turn the relay on first, then test.", APPNAME, MB_ICONINFORMATION);
+        return;
+    }
+
     wcscpy(g_testMsg, L"Testing...");
     InvalidateRect(g_hwnd, NULL, TRUE);
     UpdateWindow(g_hwnd);
-    HINTERNET hi, hu;
-    if (en && server[0]) {
-        hi = InternetOpenW(APPNAME, INTERNET_OPEN_TYPE_PROXY, server, NULL, 0);
-    } else {
-        hi = InternetOpenW(APPNAME, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
-    }
-    int ok = 0;
-    if (hi) {
-        DWORD to = 6000;
-        InternetSetOptionW(hi, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
-        hu = InternetOpenUrlW(hi, L"http://www.msftconnecttest.com/connecttest.txt", NULL, 0,
-                              INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_RELOAD, 0);
-        if (hu) {
-            char buf[64]; DWORD rd = 0;
-            if (InternetReadFile(hu, buf, sizeof(buf)-1, &rd) && rd > 0) ok = 1;
-            InternetCloseHandle(hu);
+    {
+        HINTERNET hi, hu;
+        int ok = 0;
+        if (g_mode == MODE_RELAY) {
+            wchar_t addr[64];
+            _snwprintf(addr, 64, L"127.0.0.1:%d", RelayListenPort());
+            hi = InternetOpenW(APPNAME, INTERNET_OPEN_TYPE_PROXY, addr, NULL, 0);
+        } else if (en && server[0]) {
+            hi = InternetOpenW(APPNAME, INTERNET_OPEN_TYPE_PROXY, server, NULL, 0);
+        } else {
+            hi = InternetOpenW(APPNAME, INTERNET_OPEN_TYPE_PRECONFIG, NULL, NULL, 0);
         }
-        InternetCloseHandle(hi);
+        if (hi) {
+            DWORD to = 6000;
+            InternetSetOptionW(hi, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
+            hu = InternetOpenUrlW(hi, L"http://www.msftconnecttest.com/connecttest.txt", NULL, 0,
+                                  INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_RELOAD, 0);
+            if (hu) {
+                char buf[64]; DWORD rd = 0;
+                if (InternetReadFile(hu, buf, sizeof(buf)-1, &rd) && rd > 0) ok = 1;
+                InternetCloseHandle(hu);
+            }
+            InternetCloseHandle(hi);
+        }
+        if (ok) wcscpy(g_testMsg, L"Connection OK");
+        else wcscpy(g_testMsg, L"Connection failed");
     }
-    if (ok) wcscpy(g_testMsg, L"Connection OK");
-    else wcscpy(g_testMsg, L"Connection failed");
     InvalidateRect(g_hwnd, NULL, TRUE);
+}
+
+/* Turns the local relay on or off. */
+static void ToggleRelay(void)
+{
+    wchar_t portw[16];
+    int port;
+
+    if (RelayRunning()) {
+        RelayStop();
+        KillTimer(g_hwnd, 1);
+        g_testMsg[0] = 0;
+        UpdateUi();
+        return;
+    }
+
+    GetWindowTextW(hPort, portw, 16);
+    port = _wtoi(portw);
+    if (port < 1 || port > 65535) {
+        MessageBoxW(g_hwnd, L"Port must be a number between 1 and 65535.", APPNAME, MB_ICONWARNING);
+        return;
+    }
+
+    g_upPort = port;
+    g_upCustom = (SendMessageW(hCombo, CB_GETCURSEL, 0, 0) == 1);
+    if (g_upCustom) {
+        wchar_t raw[128], clean[128];
+        GetWindowTextW(hServer, raw, 128);
+        CleanHost(raw, clean, 128);
+        if (!clean[0]) {
+            MessageBoxW(g_hwnd, L"Enter the phone's address, or switch the source back to the router gateway.", APPNAME, MB_ICONWARNING);
+            return;
+        }
+        if (!wcscmp(clean, L"localhost") || !wcsncmp(clean, L"127.", 4)) {
+            MessageBoxW(g_hwnd, L"The relay cannot point at 127.0.0.1: that is the address it listens on.\n\nEnter the phone's address, or switch the source to the router gateway.", APPNAME, MB_ICONWARNING);
+            return;
+        }
+        WideCharToMultiByte(CP_ACP, 0, clean, -1, g_upHost, sizeof(g_upHost), NULL, NULL);
+    } else {
+        char gw[64];
+        if (!GatewayCached(gw, sizeof(gw))) {
+            MessageBoxW(g_hwnd, L"No default gateway was found on this connection, so the relay was not started.\n\nSwitch the source to Custom and enter the server address.", APPNAME, MB_ICONWARNING);
+            return;
+        }
+    }
+
+    if (!RelayStart(port, AppUpstream, NULL)) {
+        wchar_t werr[400];
+        MultiByteToWideChar(CP_UTF8, 0, RelayLastError(), -1, werr, 400);
+        MessageBoxW(g_hwnd, werr[0] ? werr : L"The relay could not be started.", APPNAME, MB_ICONWARNING);
+        return;
+    }
+    SetTimer(g_hwnd, 1, 1000, NULL);
+    SaveSettings();
+    UpdateUi();
+}
+
+static void OnModeChange(void)
+{
+    int m = (int)SendMessageW(hMode, CB_GETCURSEL, 0, 0);
+    if (m != MODE_RELAY) m = MODE_SYSTEM;
+    if (m == g_mode) return;
+    if (m == MODE_SYSTEM && RelayRunning()) {
+        RelayStop();
+        KillTimer(g_hwnd, 1);
+        g_testMsg[0] = 0;
+    }
+    g_mode = m;
+    SaveSettings();
+    UpdateUi();
 }
 
 static void OnPrimary(void)
 {
     wchar_t server[512]; int en = 0;
+
+    if (g_mode == MODE_RELAY) { ToggleRelay(); return; }
+
     RegReadProxy(server, 512, &en);
     if (en) {
         RegWriteDword(L"ProxyEnable", 0);
@@ -319,6 +527,8 @@ static void PaintWindow(HWND h)
     HBITMAP bmp = CreateCompatibleBitmap(dc0, cr.right, cr.bottom);
     HGDIOBJ ob = SelectObject(dc, bmp);
     int R = cr.right;
+    wchar_t title[128], detail[700], sub[700];
+    int on = 0;
 
     HBRUSH bg = CreateSolidBrush(C_BG);
     FillRect(dc, &cr, bg); DeleteObject(bg);
@@ -328,63 +538,66 @@ static void PaintWindow(HWND h)
     RECT r1 = { S(76), S(16), R - S(24), S(46) };
     DrawTextIn(dc, L"TetherVPN", r1, fH1, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     RECT r2 = { S(77), S(46), R - S(24), S(68) };
-    DrawTextIn(dc, L"One-click system proxy", r2, fSmall, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextIn(dc, L"System proxy or local relay", r2, fSmall, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     /* status card */
-    wchar_t server[512]; int en = 0;
-    RegReadProxy(server, 512, &en);
-    RECT card = { S(24), S(88), R - S(24), S(88) + S(104) };
+    StatusStrings(title, detail, sub, &on);
+    RECT card = { S(24), S(88), R - S(24), S(214) };
     FillRoundRect(dc, card, S(14), C_CARD, C_BORDER, 1);
     RECT rs = { S(44), S(104), R - S(140), S(140) };
-    DrawTextIn(dc, en ? L"Proxy is on" : L"Proxy is off", rs, fH2, en ? C_ON : C_OFF, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT ra = { S(44), S(144), R - S(44), S(170) };
-    wchar_t addr[700];
-    if (en && server[0]) _snwprintf(addr, 700, L"Address in use:   %s", server);
-    else wcscpy(addr, L"Address in use:   none");
-    DrawTextIn(dc, addr, ra, fSmall, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    DrawTextIn(dc, title, rs, fH2, on ? C_ON : C_OFF, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT ra = { S(44), S(142), R - S(44), S(168) };
+    DrawTextIn(dc, detail, ra, fSmall, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT rb = { S(44), S(170), R - S(44), S(196) };
+    DrawTextIn(dc, sub, rb, fTiny, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     RECT pill = { R - S(24) - S(84), S(108), R - S(24) - S(20), S(136) };
-    FillRoundRect(dc, pill, S(14), en ? RGB(230,247,238) : RGB(253,236,236), en ? RGB(190,231,210) : RGB(246,205,205), 1);
-    DrawTextIn(dc, en ? L"ON" : L"OFF", pill, fTiny, en ? C_ON : C_OFF, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    FillRoundRect(dc, pill, S(14), on ? RGB(230,247,238) : RGB(253,236,236), on ? RGB(190,231,210) : RGB(246,205,205), 1);
+    DrawTextIn(dc, on ? L"ON" : L"OFF", pill, fTiny, on ? C_ON : C_OFF, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     /* advanced card */
-    RECT adv = { S(24), S(262), R - S(24), S(262) + S(272) };
+    RECT adv = { S(24), S(288), R - S(24), S(564) };
     FillRoundRect(dc, adv, S(14), C_CARD, C_BORDER, 1);
-    RECT rah = { S(44), S(280), R - S(44), S(300) };
+    RECT rah = { S(44), S(306), R - S(44), S(326) };
     DrawTextIn(dc, L"ADVANCED", rah, fTiny, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    RECT l1 = { S(44), S(312), S(150), S(334) };
+    RECT l0 = { S(44), S(338), S(150), S(360) };
+    DrawTextIn(dc, L"Mode", l0, fSmall, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT f0 = { S(150), S(332), R - S(44), S(364) };
+    FillRoundRect(dc, f0, S(8), C_FIELD, C_FIELDBRD, 1);
+
+    RECT l1 = { S(44), S(376), S(150), S(398) };
     DrawTextIn(dc, L"Source", l1, fSmall, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT f1 = { S(150), S(306), R - S(44), S(338) };
+    RECT f1 = { S(150), S(370), R - S(44), S(402) };
     FillRoundRect(dc, f1, S(8), C_FIELD, C_FIELDBRD, 1);
 
-    RECT l2 = { S(44), S(350), S(150), S(372) };
+    RECT l2 = { S(44), S(414), S(150), S(436) };
     DrawTextIn(dc, L"Server", l2, fSmall, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT f2 = { S(150), S(344), R - S(190), S(376) };
+    RECT f2 = { S(150), S(408), R - S(190), S(440) };
     FillRoundRect(dc, f2, S(8), C_FIELD, C_FIELDBRD, 1);
-    RECT l3 = { R - S(180), S(350), R - S(120), S(372) };
+    RECT l3 = { R - S(180), S(414), R - S(120), S(436) };
     DrawTextIn(dc, L"Port", l3, fSmall, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT f3 = { R - S(112), S(344), R - S(44), S(376) };
+    RECT f3 = { R - S(112), S(408), R - S(44), S(440) };
     FillRoundRect(dc, f3, S(8), C_FIELD, C_FIELDBRD, 1);
 
-    RECT l4 = { S(44), S(388), S(150), S(410) };
+    RECT l4 = { S(44), S(452), S(150), S(474) };
     DrawTextIn(dc, L"Bypass list", l4, fSmall, C_TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    RECT f4 = { S(150), S(382), R - S(44), S(414) };
+    RECT f4 = { S(150), S(446), R - S(44), S(478) };
     FillRoundRect(dc, f4, S(8), C_FIELD, C_FIELDBRD, 1);
 
-    RECT hint = { S(150), S(420), R - S(44), S(440) };
-    DrawTextIn(dc, L"Semicolon-separated. <local> keeps local addresses off the proxy.", hint, fTiny, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    RECT hint = { S(150), S(482), R - S(44), S(502) };
+    DrawTextIn(dc, L"Separate with semicolons. <local> skips local addresses.", hint, fTiny, C_MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     if (g_testMsg[0]) {
-        RECT rt = { R - S(250), S(448), R - S(44), S(484) };
+        RECT rt = { R - S(250), S(508), R - S(44), S(546) };
         COLORREF c = wcsstr(g_testMsg, L"OK") ? C_ON : (wcsstr(g_testMsg, L"Testing") ? C_MUTED : C_OFF);
         DrawTextIn(dc, g_testMsg, rt, fSmall, c, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
     }
 
     /* safety + footer */
-    RECT sf = { S(24), S(548), R - S(24), S(592) };
-    DrawTextIn(dc, L"If the internet stops working after you turn it on, press the button again to turn it off.\nOnly Windows and its apps use this proxy. Firefox and Telegram keep their own.",
+    RECT sf = { S(24), S(580), R - S(24), S(624) };
+    DrawTextIn(dc, L"System proxy mode covers Windows and the apps that follow it. Relay mode gives Telegram and Firefox one fixed address, 127.0.0.1. If the internet stops working, press the button again to turn it off.",
                sf, fTiny, C_MUTED, DT_LEFT | DT_TOP | DT_WORDBREAK);
-    RECT foot = { S(24), S(596), R - S(280), S(620) };
+    RECT foot = { S(24), S(630), R - S(280), S(654) };
     DrawTextIn(dc, L"Version " APPVERSION L"   ·   MIT license",
                foot, fTiny, RGB(152,162,176), DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -448,6 +661,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     switch (m) {
     case WM_CREATE: {
         HDC dc = GetDC(h);
+        InitializeCriticalSection(&g_gwLock);
         g_dpi = GetDeviceCaps(dc, LOGPIXELSX);
         ReleaseDC(h, dc);
         fH1   = CreateFontW(PT(19), 0,0,0, FW_SEMIBOLD, 0,0,0, DEFAULT_CHARSET, 0,0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
@@ -462,31 +676,37 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         SendMessageW(h, WM_SETICON, ICON_SMALL, (LPARAM)LoadImageW(g_inst, MAKEINTRESOURCEW(101), IMAGE_ICON, S(16), S(16), LR_DEFAULTCOLOR));
 
         hPrimary = CreateWindowExW(0, L"BUTTON", L"Turn proxy on", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                   S(24), S(200), S(472), S(48), h, (HMENU)101, NULL, NULL);
+                                   S(24), S(226), S(472), S(48), h, (HMENU)101, NULL, NULL);
         hSecondary = CreateWindowExW(0, L"BUTTON", L"Test connection", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                   S(44), S(446), S(170), S(38), h, (HMENU)103, NULL, NULL);
+                                   S(44), S(508), S(170), S(38), h, (HMENU)103, NULL, NULL);
         hCopy = CreateWindowExW(0, L"BUTTON", L"Copy address", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                   S(222), S(446), S(120), S(38), h, (HMENU)108, NULL, NULL);
+                                   S(222), S(508), S(120), S(38), h, (HMENU)108, NULL, NULL);
         hTg = CreateWindowExW(0, L"BUTTON", L"Contact the developer", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                   S(250), S(596), S(180), S(24), h, (HMENU)109, NULL, NULL);
+                                   S(250), S(630), S(180), S(24), h, (HMENU)109, NULL, NULL);
         hAbout = CreateWindowExW(0, L"BUTTON", L"About", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW | WS_TABSTOP,
-                                   S(446), S(596), S(50), S(24), h, (HMENU)110, NULL, NULL);
+                                   S(446), S(630), S(50), S(24), h, (HMENU)110, NULL, NULL);
+        hMode = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                                S(154), S(332), S(272), S(200), h, (HMENU)111, NULL, NULL);
+        SendMessageW(hMode, CB_ADDSTRING, 0, (LPARAM)L"System proxy");
+        SendMessageW(hMode, CB_ADDSTRING, 0, (LPARAM)L"Local relay");
+        SendMessageW(hMode, CB_SETCURSEL, 0, 0);
         hCombo = CreateWindowExW(0, L"COMBOBOX", NULL, WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                                 S(154), S(308), S(272), S(200), h, (HMENU)104, NULL, NULL);
+                                 S(154), S(370), S(272), S(200), h, (HMENU)104, NULL, NULL);
         SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)L"Router gateway");
         SendMessageW(hCombo, CB_ADDSTRING, 0, (LPARAM)L"Custom server");
         SendMessageW(hCombo, CB_SETCURSEL, 0, 0);
         hServer = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                  S(158), S(348), S(160), S(24), h, (HMENU)105, NULL, NULL);
+                                  S(158), S(410), S(160), S(24), h, (HMENU)105, NULL, NULL);
         hPort = CreateWindowExW(0, L"EDIT", L"8080", WS_CHILD | WS_VISIBLE | ES_NUMBER | ES_AUTOHSCROLL,
-                                S(372), S(348), S(60), S(24), h, (HMENU)106, NULL, NULL);
+                                S(372), S(410), S(60), S(24), h, (HMENU)106, NULL, NULL);
         hBypass = CreateWindowExW(0, L"EDIT", L"<local>", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                                  S(158), S(386), S(274), S(24), h, (HMENU)107, NULL, NULL);
+                                  S(158), S(448), S(274), S(24), h, (HMENU)107, NULL, NULL);
         SendMessageW(hPrimary, WM_SETFONT, (WPARAM)fBtn, TRUE);
         SendMessageW(hSecondary, WM_SETFONT, (WPARAM)fSmall, TRUE);
         SendMessageW(hCopy, WM_SETFONT, (WPARAM)fSmall, TRUE);
         SendMessageW(hTg, WM_SETFONT, (WPARAM)fTiny, TRUE);
         SendMessageW(hAbout, WM_SETFONT, (WPARAM)fTiny, TRUE);
+        SendMessageW(hMode, WM_SETFONT, (WPARAM)fSmall, TRUE);
         SendMessageW(hCombo, WM_SETFONT, (WPARAM)fSmall, TRUE);
         SendMessageW(hServer, WM_SETFONT, (WPARAM)fSmall, TRUE);
         SendMessageW(hPort, WM_SETFONT, (WPARAM)fSmall, TRUE);
@@ -509,17 +729,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_SIZE: {
         RECT cr; GetClientRect(h, &cr);
         int R = cr.right;
-        MoveWindow(hPrimary, S(24), S(200), R - S(48), S(48), TRUE);
-        MoveWindow(hSecondary, S(44), S(446), S(170), S(38), TRUE);
-        MoveWindow(hCopy, S(222), S(446), S(120), S(38), TRUE);
-        MoveWindow(hTg, R - S(270), S(596), S(180), S(24), TRUE);
-        MoveWindow(hAbout, R - S(84), S(596), S(50), S(24), TRUE);
-        MoveWindow(hCombo, S(154), S(308), R - S(44) - S(154) - S(8), S(200), TRUE);
-        MoveWindow(hServer, S(158), S(348), R - S(190) - S(158) - S(8), S(24), TRUE);
-        MoveWindow(hPort, R - S(108), S(348), S(58), S(24), TRUE);
-        MoveWindow(hBypass, S(158), S(386), R - S(44) - S(158) - S(8), S(24), TRUE);
+        MoveWindow(hPrimary, S(24), S(226), R - S(48), S(48), TRUE);
+        MoveWindow(hSecondary, S(44), S(508), S(170), S(38), TRUE);
+        MoveWindow(hCopy, S(222), S(508), S(120), S(38), TRUE);
+        MoveWindow(hTg, R - S(270), S(630), S(180), S(24), TRUE);
+        MoveWindow(hAbout, R - S(84), S(630), S(50), S(24), TRUE);
+        MoveWindow(hMode, S(154), S(332), R - S(44) - S(154) - S(8), S(200), TRUE);
+        MoveWindow(hCombo, S(154), S(370), R - S(44) - S(154) - S(8), S(200), TRUE);
+        MoveWindow(hServer, S(158), S(410), R - S(190) - S(158) - S(8), S(24), TRUE);
+        MoveWindow(hPort, R - S(108), S(410), S(58), S(24), TRUE);
+        MoveWindow(hBypass, S(158), S(448), R - S(44) - S(158) - S(8), S(24), TRUE);
         return 0;
     }
+    case WM_TIMER:
+        if (w == 1) { UpdateUi(); return 0; }
+        break;
     case WM_PAINT: PaintWindow(h); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_CTLCOLOREDIT: {
@@ -543,39 +767,47 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case 101: OnPrimary(); return 0;
         case 103: TestConnection(); return 0;
         case 108: {
-            wchar_t server[512]; int en = 0;
-            RegReadProxy(server, 512, &en);
-            if (en && server[0]) {
-                if (OpenClipboard(h)) {
-                    EmptyClipboard();
-                    size_t cb = (wcslen(server) + 1) * sizeof(wchar_t);
-                    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, cb);
-                    if (g) {
-                        void *p = GlobalLock(g);
-                        if (p) { memcpy(p, server, cb); GlobalUnlock(g); SetClipboardData(CF_UNICODETEXT, g); }
-                    }
-                    CloseClipboard();
+            if (g_mode == MODE_RELAY) {
+                if (RelayRunning()) {
+                    wchar_t a[64];
+                    _snwprintf(a, 64, L"127.0.0.1:%d", RelayListenPort());
+                    CopyText(a);
+                    wcscpy(g_testMsg, L"Address copied");
+                    InvalidateRect(h, NULL, TRUE);
+                } else {
+                    MessageBoxW(h, L"The relay is off, so there is no address to copy.", APPNAME, MB_ICONINFORMATION);
                 }
-                wcscpy(g_testMsg, L"Address copied");
-                InvalidateRect(h, NULL, TRUE);
-            } else {
-                MessageBoxW(h, L"The proxy is off, so there is no address to copy.", APPNAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            {
+                wchar_t server[512]; int en = 0;
+                RegReadProxy(server, 512, &en);
+                if (en && server[0]) {
+                    CopyText(server);
+                    wcscpy(g_testMsg, L"Address copied");
+                    InvalidateRect(h, NULL, TRUE);
+                } else {
+                    MessageBoxW(h, L"The proxy is off, so there is no address to copy.", APPNAME, MB_ICONINFORMATION);
+                }
             }
             return 0;
         }
         case 109: ShellExecuteW(h, L"open", TELEGRAM_URL, NULL, NULL, SW_SHOWNORMAL); return 0;
         case 110: {
-            wchar_t msg[512];
-            _snwprintf(msg, 512,
-                L"%s %s\n\nTurns the Windows system proxy on and off in one click.\n\nUse the Contact the developer button at the bottom of the window to reach the author.\n\nMIT license. Source code included with the program.",
+            wchar_t msg[900];
+            _snwprintf(msg, 900,
+                L"%s %s\n\nTwo ways to reach your phone's proxy:\n\nSystem proxy turns the Windows proxy on and off in one click.\n\nLocal relay runs a small proxy on 127.0.0.1, so Telegram and Firefox can be pointed at one address that never changes.\n\nUse the Contact the developer button at the bottom of the window to reach the author.\n\nMIT license. Source code included with the program.",
                 APPNAME, APPVERSION);
             MessageBoxW(h, msg, L"About " APPNAME, MB_ICONINFORMATION);
             return 0;
         }
         case 104: if (HIWORD(w) == CBN_SELCHANGE) UpdateUi(); return 0;
+        case 111: if (HIWORD(w) == CBN_SELCHANGE) OnModeChange(); return 0;
         }
         break;
     case WM_DESTROY:
+        KillTimer(h, 1);
+        RelayStop();
         SaveSettings();
         PostQuitMessage(0);
         return 0;
@@ -595,7 +827,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     wc.lpszClassName = L"TetherVPNWnd";
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(101));
     RegisterClassW(&wc);
-    RECT wr = { 0, 0, 520, 636 };
+    RECT wr = { 0, 0, 520, 670 };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     AdjustWindowRectEx(&wr, style, FALSE, 0);
     int W = wr.right - wr.left, H = wr.bottom - wr.top;
