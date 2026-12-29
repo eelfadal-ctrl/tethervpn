@@ -85,13 +85,13 @@ This is the route to use first for Telegram and Firefox too, because it needs no
 
 1. Settings, then **Advanced**.
 2. **Connection type**, then **Use system proxy settings**.
-3. Fully quit Telegram from the tray icon and open it again. Closing the window is not enough, it keeps running.
+3. Quit Telegram properly, then open it again. Right-click its icon in the notification area, next to the clock, and choose **Quit Telegram**, or open the **☰** menu and choose **Quit Telegram**. Closing the window only hides it: Telegram keeps running in the background with the old proxy, which is why it can look like the setting did nothing.
 
 **Firefox**
 
 1. Settings, search for `proxy`, open **Network Settings**, then **Settings...**
 2. Choose **Use system proxy settings**. On a normal install this is already selected.
-3. OK.
+3. OK. Firefox picks the change up as soon as you press OK.
 
 Nothing else to set. The address those apps see is `127.0.0.1`, which the relay keeps, so when the phone comes back with a different address nothing needs changing anywhere.
 
@@ -105,6 +105,25 @@ Both routes go through the same relay, so use whichever the app respects. From t
 Turning the relay off, or closing TetherVPN, puts your Windows proxy back exactly as it was before: if it was off, it goes back to off, and if it pointed somewhere else, it goes back to that.
 
 If an app stops loading pages while the relay is on, press **Test connection**: it now goes through the relay itself, so a failure means the phone's proxy is not answering, not that the app is misconfigured.
+
+## Troubleshooting
+
+**Telegram still cannot connect after you switch the relay on.**
+Telegram reads the Windows proxy when it starts, so it has to be restarted properly, not just closed:
+
+1. Right-click the Telegram icon in the notification area, next to the clock, and choose **Quit Telegram**. The **☰** menu has **Quit Telegram** too.
+2. Open Telegram again.
+
+Closing the window is not enough. Telegram keeps running in the background, with the proxy it read at startup, until you quit it.
+
+**Firefox still goes straight out, not through the phone.**
+Settings, search for `proxy`, **Network Settings**, **Settings...**, and check that **Use system proxy settings** is selected, not a manual proxy and not "No proxy". A proxy extension can override this: switch it off while you test.
+
+**Nothing on the PC has internet, and the relay is off.**
+The relay is not a service, so it only runs while TetherVPN is open and switched on. After a restart, open TetherVPN and press **Turn relay on** again. If the Windows proxy was left pointing at `127.0.0.1` while the relay was off, turn the relay on and off once: that puts your previous Windows proxy back.
+
+**The relay is on but pages do not load.**
+Press **Test connection**. It goes through the relay itself, so a failure means the phone's proxy app is not answering: check that it is running and that LAN sharing is on.
 
 ## How it works
 
@@ -183,6 +202,7 @@ That builds the relay without the GUI and runs `relay_selftest.py` against it wi
 - Telegram and Firefox have to be told to use the system proxy, once: their own "custom proxy" setting takes priority over the Windows one. With relay mode on, the system proxy is `127.0.0.1` and stays valid, which is why the system route is the one to use. See step 4 for the fallback if an app ignores it.
 - If Windows refuses the proxy write (rare, usually a locked-down account), the relay still starts and the status card says the Windows proxy could not be set, so you can set it by hand in Settings, Network, Proxy.
 - A wrong proxy address will cut your internet until you press the button again. That is what the button is for.
+- The relay is not a service and not a background task: it runs only while TetherVPN is open and switched on. After a restart, or after closing the app, press **Turn relay on** again. Nothing keeps running behind your back.
 - The relay only listens on `127.0.0.1`, so other machines on the network cannot use it. That is deliberate.
 - Apps that use their own DNS over HTTPS inside the app (some browsers) may still resolve names themselves; the relay forwards what the app sends it.
 - It only changes settings for the current user, so it never needs admin rights and cannot break another account.
